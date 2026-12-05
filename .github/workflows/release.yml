@@ -1,0 +1,288 @@
+# Builds VirtualDub2 (x64 + Win32) together with its plugins and publishes
+# a GitHub Release.
+#
+# Runs only by hand: Actions tab -> Build & Release -> Run workflow.
+# Pushes do not start it.
+#   - "Release tag" filled in (e.g. v2.6.0-1): build, then publish a release
+#     with exactly that tag. The run stops before building if the tag already
+#     exists.
+#   - "Release tag" left empty: only build; download the packages from the
+#     run's Artifacts section.
+
+name: Build & Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v2.6.0-1). Leave empty to only build."
+        type: string
+        required: false
+        default: ""
+
+# Never run two releases at once
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  # Check the typed-in tag first, so a bad or already used tag fails
+  # in seconds instead of after the whole build
+  check-tag:
+    name: Check release tag
+    if: inputs.tag != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          if ! [[ "$TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Tag '$TAG' may only contain letters, digits, '.', '_' and '-'"
+            exit 1
+          fi
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" > /dev/null 2>&1; then
+            echo "::error::Tag '$TAG' already exists"
+            exit 1
+          fi
+          echo "Release tag: $TAG"
+
+  build:
+    name: Build ${{ matrix.platform }}
+    needs: check-tag
+    # Run when the tag check passed, or was skipped because no tag was given
+    if: ${{ !cancelled() && (needs.check-tag.result == 'success' || needs.check-tag.result == 'skipped') }}
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: x64
+            package_script: create_package.cmd
+            ffmpeg_script: step1_get_ffmpeg.cmd
+            ffmpeg_dir: bin_x64
+            # 9.0 is no longer in this release; 9.1 has the same DLL/.lib names
+            ffmpeg_download: https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-win64-gpl-shared-9.1.zip
+            d3dx_arch: x64
+          - platform: Win32
+            package_script: win32_create_package.cmd
+            ffmpeg_script: win32_step1_get_ffmpeg.cmd
+            ffmpeg_dir: bin_win32
+            # 9.0 is no longer in this release; 9.1 has the same DLL/.lib names
+            ffmpeg_download: https://github.com/defisym/FFmpeg-Builds-Win32/releases/download/latest/ffmpeg-n9.1-latest-win32-gpl-shared-9.1.zip
+            d3dx_arch: x86
+
+    steps:
+      # ---- Sources: the packaging scripts expect the plugins as sibling folders
+      - name: Checkout VirtualDub2
+        uses: actions/checkout@v7
+        with:
+          path: VirtualDub2
+          fetch-depth: 0   # update_revision.cmd counts commits for REV_NUM
+
+      - name: Checkout avlib_vdplugin
+        uses: actions/checkout@v7
+        with: { repository: v0lt/avlib_vdplugin, path: avlib_vdplugin, fetch-depth: 0 }
+
+      - name: Checkout scripted_vdplugin
+        uses: actions/checkout@v7
+        with: { repository: v0lt/scripted_vdplugin, path: scripted_vdplugin, fetch-depth: 0 }
+
+      - name: Checkout MPEG2_vdplugin
+        uses: actions/checkout@v7
+        with: { repository: v0lt/MPEG2_vdplugin, path: MPEG2_vdplugin, fetch-depth: 0 }
+
+      - name: Checkout x264_vdplugin
+        uses: actions/checkout@v7
+        with: { repository: v0lt/x264_vdplugin, path: x264_vdplugin, fetch-depth: 0 }
+
+      # ---- Tools
+      - name: Set up MSBuild
+        uses: microsoft/setup-msbuild@v3
+
+      - name: Install YASM
+        run: choco install yasm -y --no-progress
+
+      - name: Register 7-Zip for the .cmd scripts
+        shell: pwsh
+        run: |
+          # The scripts look up 7-Zip in the registry; make sure the key exists.
+          if (-not (Test-Path 'HKLM:\SOFTWARE\7-Zip')) {
+            New-Item 'HKLM:\SOFTWARE\7-Zip' -Force | Out-Null
+            Set-ItemProperty 'HKLM:\SOFTWARE\7-Zip' -Name Path -Value 'C:\Program Files\7-Zip\'
+          }
+
+      # ---- FFmpeg (downloaded by the avlib script)
+      # The avlib script's own download URL no longer works from the runner.
+      # Download the zip from ffmpeg_download (matrix) with retries and save it
+      # under the file name the script expects; the script then finds it
+      # already present and only extracts it.
+      - name: Pre-download FFmpeg archive
+        working-directory: avlib_vdplugin
+        shell: pwsh
+        run: |
+          $script = Get-Content '${{ matrix.ffmpeg_script }}' -Raw
+          if ($script -notmatch '(?m)^SET FFMPEG_ZIP=(.+?)\s*$') { throw "FFMPEG_ZIP not found in script" }
+          $zip = $Matches[1]
+          $url = '${{ matrix.ffmpeg_download }}'
+          $out = "ffmpeg\$zip"
+          for ($i = 1; $i -le 6; $i++) {
+            Write-Host "Attempt $i : $url"
+            curl.exe -fL --retry 3 --retry-delay 10 -o $out $url
+            if ($LASTEXITCODE -eq 0) {
+              7z t $out | Out-Null
+              if ($LASTEXITCODE -eq 0) { Write-Host "OK: $((Get-Item $out).Length) bytes"; exit 0 }
+              Write-Host "Downloaded file is not a valid zip"
+            }
+            Remove-Item $out -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 60
+          }
+          throw "Could not download $url"
+
+      - name: Download FFmpeg
+        working-directory: avlib_vdplugin
+        shell: cmd
+        run: |
+          call ${{ matrix.ffmpeg_script }} < NUL
+          if not exist "ffmpeg\${{ matrix.ffmpeg_dir }}\avcodec-63.dll" (echo FFmpeg download failed & exit /b 1)
+          exit /b 0
+
+      # ---- Build
+      # revision.h is normally created by a pre-build event in VirtualDub2.vcxproj,
+      # but Asuka is compiled before it and already needs it. Create it first.
+      - name: Generate revision.h
+        shell: cmd
+        run: |
+          for %%D in (VirtualDub2 avlib_vdplugin scripted_vdplugin MPEG2_vdplugin x264_vdplugin) do (
+            pushd %%D
+            call update_revision.cmd
+            if not exist revision.h (echo revision.h not created in %%D & exit /b 1)
+            type revision.h
+            popd
+          )
+
+      # Asuka (VirtualDub2's shader/font build tool) needs d3dx9_43.dll,
+      # D3DCompiler_43.dll and d3dx9_31.dll from the legacy DirectX runtime,
+      # which the runner doesn't have. Get them from Microsoft (NuGet package +
+      # DirectX June 2010 runtime) and put them on PATH.
+      - name: Provide D3DX9 DLLs for Asuka
+        shell: pwsh
+        run: |
+          $nupkg = "$env:RUNNER_TEMP\d3dx.nupkg"
+          Invoke-WebRequest 'https://www.nuget.org/api/v2/package/Microsoft.DXSDK.D3DX' -OutFile $nupkg
+          7z x $nupkg "-o$env:RUNNER_TEMP\d3dx" -y | Out-Null
+          $src  = "$env:RUNNER_TEMP\d3dx\build\native\release\bin\${{ matrix.d3dx_arch }}"
+          $dest = "$env:RUNNER_TEMP\d3dx_bin"
+          New-Item -ItemType Directory -Force $dest | Out-Null
+          foreach ($name in 'd3dx9_43.dll', 'D3DCompiler_43.dll') {
+            $dll = Get-ChildItem $src -Filter $name | Select-Object -First 1
+            if (-not $dll) { throw "$name (${{ matrix.d3dx_arch }}) not found in NuGet package" }
+            Copy-Item $dll.FullName "$dest\$name" -Force
+          }
+
+          # Asuka compiles .fx files with D3DXSHADER_USE_LEGACY_D3DX9_31_DLL, so
+          # d3dx9_43.dll also loads d3dx9_31.dll. That one is only in the
+          # DirectX June 2010 runtime: extract it from there.
+          $redist = "$env:RUNNER_TEMP\dx_redist.exe"
+          $dxdir  = "$env:RUNNER_TEMP\dx_redist"
+          Invoke-WebRequest 'https://download.microsoft.com/download/8/4/a/84a35bf1-dafe-4ae8-82af-ad2ae20b6b14/directx_Jun2010_redist.exe' -OutFile $redist
+          Start-Process $redist -ArgumentList '/Q', "/T:$dxdir" -Wait
+          $cab = Get-ChildItem $dxdir -Filter '*d3dx9_31_${{ matrix.d3dx_arch }}.cab' | Select-Object -First 1
+          if (-not $cab) { throw "d3dx9_31 cab (${{ matrix.d3dx_arch }}) not found in DirectX redist" }
+          expand.exe $cab.FullName -F:d3dx9_31.dll $dest
+          if (-not (Test-Path "$dest\d3dx9_31.dll")) { throw "d3dx9_31.dll could not be extracted" }
+
+          Get-ChildItem $dest | Select-Object FullName, Length
+          # Windows finds DLLs on PATH; later steps get this folder on PATH
+          $dest >> $env:GITHUB_PATH
+
+      - name: Build VirtualDub2
+        working-directory: VirtualDub2
+        run: msbuild VirtualDub2.sln /m /t:Rebuild /p:Configuration=Release /p:Platform=${{ matrix.platform }}
+
+      - name: Build plugins
+        shell: pwsh
+        run: |
+          $solutions = @(
+            'avlib_vdplugin\avlib_vdplugin.sln',
+            'scripted_vdplugin\scripted.sln',
+            'MPEG2_vdplugin\MPEG2_vdplugin.sln',
+            'x264_vdplugin\x264_vdplugin.sln'
+          )
+          # Use the runner's own C++ toolset for all plugins: scripted's
+          # platform.props has no entry for Visual Studio 2026 (it falls back
+          # to v100) and MPEG2 hardcodes v143 (Visual Studio 2022).
+          $vsver = [int](& "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property catalog_productLineVersion | Select-Object -First 1)
+          $toolset = @{ 2019 = 'v142'; 2022 = 'v143' }[$vsver]
+          if (-not $toolset) { $toolset = 'v145' }
+          Write-Host "Visual Studio $vsver -> PlatformToolset $toolset"
+          foreach ($sln in $solutions) {
+            Write-Host "::group::$sln"
+            msbuild $sln /m /t:Rebuild /p:Configuration=Release /p:Platform=${{ matrix.platform }} /p:PlatformToolset=$toolset
+            if ($LASTEXITCODE -ne 0) { throw "Build failed: $sln" }
+            Write-Host "::endgroup::"
+          }
+
+      # ---- Package with the project's own script
+      - name: Create package
+        working-directory: VirtualDub2
+        shell: cmd
+        run: |
+          call ${{ matrix.package_script }} < NUL
+          dir /b _out\*.7z || (echo Packaging failed & exit /b 1)
+          exit /b 0
+
+      - name: Upload package
+        uses: actions/upload-artifact@v7
+        with:
+          name: VirtualDub2-${{ matrix.platform }}
+          path: VirtualDub2/_out/*.7z
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: build
+    if: ${{ !cancelled() && inputs.tag != '' && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download packages
+        uses: actions/download-artifact@v8
+        with:
+          path: packages
+          merge-multiple: true
+
+      - name: Name files without the version
+        run: |
+          # e.g. VirtualDub2_v2.6.0.1285.7z       -> VirtualDub2.7z
+          #      VirtualDub2_v2.6.0.1285_win32.7z -> VirtualDub2_win32.7z
+          cd packages
+          for f in *.7z; do
+            if [[ "$f" == *_win32.7z ]]; then
+              new="VirtualDub2_win32.7z"
+            else
+              new="VirtualDub2.7z"
+            fi
+            mv -v "$f" "$new"
+          done
+          [ $(ls *.7z | wc -l) -eq 2 ] || { echo "::error::Expected 2 packages"; ls; exit 1; }
+
+      - name: Checksums
+        run: |
+          cd packages
+          sha256sum *.7z > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          gh release create "$TAG" packages/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "VirtualDub2 $TAG" \
+            --target "$GITHUB_SHA" \
+            --generate-notes
